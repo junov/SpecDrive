@@ -4,7 +4,9 @@ description: >-
   The final step of the SpecDrive process. Pushes committed changes to the upstream repository,
   closes associated issues completely fixed by the pushed commits, manages code reviews / pull
   requests with issue-closing annotations (e.g. 'Closes #123'), and comments 'Fixed in release <version>'
-  on all fixed issues whenever release tags are pushed or merged.
+  on all fixed issues whenever release tags are pushed or merged. Also performs a low-noise post-push
+  check (`specdrive.py lint --json`) and suggests a scoped `spec-cleanup` only when accumulated churn
+  or warnings warrant it.
 ---
 
 # Spec-Submit
@@ -94,3 +96,14 @@ Present a concise submission summary to the user:
 - Code review / Pull Request link (if created) with closing annotations noted.
 - Closed issues (if direct push).
 - Release tags pushed and issues commented with `"Fixed in release <version>"`.
+
+---
+
+### 5. Periodic Scoped Cleanup Check (Low-Noise)
+After pushing commits upstream, run the read-only accumulation check:
+```bash
+python scripts/specdrive.py lint --json
+```
+- **If `cleanupRecommended` is `true`:** Append a brief, non-intrusive note to the submission summary suggesting a **scoped** `spec-cleanup` run targeting `suggestedScope` (citing `syncCommitsSinceLastCleanup` and `metrics.warningCount`), e.g.:
+  > Optional maintenance: `<N>` sync commits and `<M>` lint warnings have accumulated since the last cleanup. Consider running a scoped `spec-cleanup` (`--scope <path>`) when convenient.
+- **If `cleanupRecommended` is `false`:** Say nothing about cleanup — never nag on every push.

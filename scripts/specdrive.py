@@ -21,7 +21,8 @@ Usage:
     python specdrive.py trace [--id AUTH-001] [--json]
     python specdrive.py next-id AUTH
     python specdrive.py check [--json]
-    python specdrive.py accept -m "Add password reset" [--force]
+    python specdrive.py lint [--scope PATH ...] [--max-req-words N] [--max-src-lines N] [--strict] [--json]
+    python specdrive.py accept -m "Add password reset" [--cleanup] [--force]
     python specdrive.py log
     python specdrive.py base
     python specdrive.py init
@@ -37,7 +38,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
@@ -50,8 +51,18 @@ SPEC_REF_RE = re.compile(rf"@spec\s+(?P<ids>{ID_PATTERN}(?:\s*,\s*{ID_PATTERN})*
 REQ_PARENT_RE = re.compile(r"^\s*(functional\s+|non-functional\s+)?requirements\s*$", re.I)
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
 TRAILER = "Spec-Sync"
+CLEANUP_TRAILER = "Spec-Cleanup"
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 SPEC_DIR, SRC_DIR, TEST_DIR = "spec", "src", "test"
+TODO_RE = re.compile(r"\b(?P<tag>TODO|FIXME|HACK|XXX)\b(?P<rest>.*)")
+ISSUE_REF_RE = re.compile(r"#(\d+)")
+HISTORICAL_NEG_RE = re.compile(
+    r"\b(?:no longer|formerly|previously|deprecated|legacy)\b"
+    r"|\binstead of (?:the )?(?:old|legacy|previous)\b",
+    re.I,
+)
+EMPTY_OPEN_Q_RE = re.compile(r"^\s*(?:[-*]\s*)?(?:none\b.*|n/a\.?)$", re.I)
+OPEN_Q_HEADING_RE = re.compile(r"^\s*open\s+questions\s*$", re.I)
 BINARY_EXT = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".gz", ".exe", ".dll", ".so",
               ".dylib", ".class", ".jar", ".pyc", ".woff", ".woff2", ".ttf", ".mp4", ".mp3", ".lock"}
 MAX_SCAN_BYTES = 2 * 1024 * 1024
@@ -510,6 +521,206 @@ def cmd_check(git: Git, args) -> int:
     return 1 if problems else 0
 
 
+def _matches_scope(rel_path: str, scopes: Sequence[str]) -> bool:
+    if not scopes:
+        return True
+    norm = rel_path.replace("\\", "/").strip("/")
+    for raw in scopes:
+        prefix = raw.replace("\\", "/").strip().strip("/")
+        if not prefix:
+            continue
+        if norm == prefix or norm.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def _module_bucket(rel_path: str) -> str:
+    parts = rel_path.replace("\\", "/").split("/")
+    if parts[0] == SPEC_DIR:
+        return rel_path.replace("\\", "/")
+    if parts[0] == SRC_DIR:
+        if len(parts) >= 3:
+            return "/".join(parts[:3])
+        if len(parts) >= 2:
+            return "/".join(parts[:2])
+    return rel_path.replace("\\", "/")
+
+
+def _compute_cleanup_accumulation(git: Git) -> dict:
+    if not git.has_commits():
+        return {"syncCommitsSinceLastCleanup": 0, "hotspots": []}
+    last_clean_lines = git.lines(
+        "log", "-1", "--format=%H", "--extended-regexp", f"--grep=^{CLEANUP_TRAILER}:", "HEAD"
+    )
+    rev_range = f"{last_clean_lines[0].strip()}..HEAD" if last_clean_lines else "HEAD"
+    sync_shas = git.lines(
+        "log", "--format=%H", "--extended-regexp", f"--grep=^{TRAILER}:", rev_range
+    )
+    churn: Counter = Counter()
+    for sha in sync_shas:
+        touched_buckets = {
+            _module_bucket(f)
+            for f in git.lines("diff-tree", "--no-commit-id", "--name-only", "-r", sha, "--", SPEC_DIR, SRC_DIR)
+        }
+        for bucket in touched_buckets:
+            churn[bucket] += 1
+    hotspots = [{"path": path, "syncTouches": count}
+                for path, count in churn.most_common(5) if count >= 3]
+    return {"syncCommitsSinceLastCleanup": len(sync_shas), "hotspots": hotspots}
+
+
+def cmd_lint(git: Git, args) -> int:
+    scopes: List[str] = list(args.scope or [])
+    max_req_words: int = args.max_req_words
+    max_src_lines: int = args.max_src_lines
+    warnings: List[dict] = []
+    todos: List[dict] = []
+    warning_buckets: Counter = Counter()
+
+    def add_warning(kind: str, path: str, line: int, message: str) -> None:
+        warnings.append({"kind": kind, "location": f"{path}:{line}", "path": path, "message": message})
+        warning_buckets[_module_bucket(path)] += 1
+
+    # 1. Spec hygiene checks
+    spec_sources = working_spec(git)
+    spec_bytes = 0
+    spec_lines = 0
+    scoped_spec_count = 0
+    for rel, text in sorted(spec_sources.items()):
+        if not _matches_scope(rel, scopes):
+            continue
+        scoped_spec_count += 1
+        spec_bytes += (git.root / rel).stat().st_size
+        file_lines = text.splitlines()
+        spec_lines += len(file_lines)
+        in_fence = False
+        for idx, line in enumerate(file_lines, 1):
+            if FENCE_RE.match(line):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            m = HISTORICAL_NEG_RE.search(line)
+            if m:
+                snippet = line.strip()
+                if len(snippet) > 120:
+                    snippet = snippet[:117] + "..."
+                add_warning("historical_negative", rel, idx,
+                            f"Possible historical/iteration negative ('{m.group(0)}'): {snippet}")
+
+        for sec in parse_spec(text, rel):
+            if not sec.is_req and OPEN_Q_HEADING_RE.match(sec.title):
+                content_lines = [l.strip() for l in sec.body if l.strip()]
+                if not content_lines or all(EMPTY_OPEN_Q_RE.match(l) for l in content_lines):
+                    add_warning("empty_section", rel, sec.line,
+                                "Empty stub 'Open questions' section (only 'None' / 'N/A').")
+            if sec.is_req:
+                prose_lines: List[str] = []
+                for bl in sec.body:
+                    stripped = bl.strip()
+                    if re.match(r"^(Acceptance|Notes)\s*:", stripped, re.I):
+                        break
+                    prose_lines.append(stripped)
+                prose_words = sum(len(l.split()) for l in prose_lines)
+                if prose_words > max_req_words:
+                    add_warning("run_on_requirement", rel, sec.line,
+                                f"{sec.req_id} prose has {prose_words} words (max {max_req_words}).")
+                else:
+                    for offset, pl in enumerate(prose_lines, 1):
+                        wc = len(pl.split())
+                        if wc > 120:
+                            add_warning("run_on_requirement", rel, sec.line + offset,
+                                        f"{sec.req_id} has a single line with {wc} words (max 120).")
+                            break
+
+    # 2. Large source files & TODO/FIXME/HACK/XXX inventory across spec/, src/, test/
+    large_files: List[dict] = []
+    for rel in git.working_files(SPEC_DIR, SRC_DIR, TEST_DIR):
+        if not _matches_scope(rel, scopes):
+            continue
+        path = git.root / rel
+        if path.suffix.lower() in BINARY_EXT or path.stat().st_size > MAX_SCAN_BYTES:
+            continue
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lines = content.splitlines()
+        if rel.split("/", 1)[0] == SRC_DIR and len(lines) > max_src_lines:
+            large_files.append({"path": rel, "lines": len(lines)})
+            add_warning("large_source_file", rel, len(lines),
+                        f"{rel} has {len(lines)} lines (max {max_src_lines}).")
+        for idx, line in enumerate(lines, 1):
+            tm = TODO_RE.search(line)
+            if tm:
+                issues = [f"#{n}" for n in ISSUE_REF_RE.findall(tm.group(0))]
+                todos.append({
+                    "tag": tm.group("tag"),
+                    "location": f"{rel}:{idx}",
+                    "issues": issues,
+                    "text": line.strip()[:120],
+                })
+
+    # 3. Accumulation & scoped recommendation
+    accum = _compute_cleanup_accumulation(git)
+    sync_count = accum["syncCommitsSinceLastCleanup"]
+    hotspots = accum["hotspots"]
+    cleanup_recommended = (
+        (sync_count >= 5 and (len(warnings) >= 3 or len(hotspots) > 0))
+        or len(warnings) >= 6
+    )
+    suggested_scores: Counter = Counter()
+    for bucket, count in warning_buckets.items():
+        suggested_scores[bucket] += count * 2
+    for hs in hotspots:
+        suggested_scores[hs["path"]] += hs["syncTouches"]
+    suggested_scope = [p for p, _ in suggested_scores.most_common(2)]
+
+    report = {
+        "ok": len(warnings) == 0,
+        "scope": scopes,
+        "metrics": {
+            "specFiles": scoped_spec_count,
+            "specBytes": spec_bytes,
+            "specLines": spec_lines,
+            "warningCount": len(warnings),
+            "todoCount": len(todos),
+            "largeSourceFiles": len(large_files),
+        },
+        "syncCommitsSinceLastCleanup": sync_count,
+        "hotspots": hotspots,
+        "cleanupRecommended": cleanup_recommended,
+        "suggestedScope": suggested_scope,
+        "warnings": warnings,
+        "todos": todos,
+    }
+    if args.json:
+        emit_json(report)
+    else:
+        out = [
+            "# SpecDrive lint",
+            "",
+            f"Spec files: {scoped_spec_count} ({spec_bytes} bytes, {spec_lines} lines)",
+            f"Warnings: {len(warnings)} | TODO/FIXME markers: {len(todos)} | Sync commits since last cleanup: {sync_count}",
+        ]
+        if warnings:
+            out += ["", "## Warnings"]
+            out += [f"- [{w['kind']}] {w['location']}: {w['message']}" for w in warnings]
+        if todos:
+            out += ["", "## TODO / FIXME Markers"]
+            out += [f"- {t['location']} ({t['tag']}): {t['text']}" for t in todos]
+        if hotspots:
+            out += ["", "## Churn Hotspots"]
+            out += [f"- {h['path']} ({h['syncTouches']} sync commit(s))" for h in hotspots]
+        if cleanup_recommended:
+            scope_hint = " ".join(f"--scope {p}" for p in suggested_scope)
+            out += ["", f"Cleanup recommended: yes{(' — suggested: ' + scope_hint) if scope_hint else ''}"]
+        else:
+            out += ["", "Cleanup recommended: no"]
+        print("\n".join(out))
+    return 1 if (args.strict and warnings) else 0
+
+
 def cmd_accept(git: Git, args) -> int:
     """Commit spec/ src/ test/ (plus anything already staged) as a sync commit with trailers."""
     d = compute_delta(git)
@@ -528,11 +739,16 @@ def cmd_accept(git: Git, args) -> int:
     def ids(kind: str) -> str:
         return ", ".join(c.section.req_id for c in d.changes if c.section.is_req and c.kind == kind)
 
-    msg = [f"spec-sync: {args.message}" if args.message else "spec-sync", ""]
+    raw_msg = (args.message or "").strip()
+    if raw_msg.lower().startswith("spec-sync:"):
+        raw_msg = raw_msg[len("spec-sync:"):].strip()
+    msg = [f"spec-sync: {raw_msg}" if raw_msg else "spec-sync", ""]
     ctx = [f"- context {c.kind.lower()}: {c.section.key}" for c in d.changes if not c.section.is_req]
     if ctx:
         msg += ctx + [""]
     msg.append(f"{TRAILER}: v1")
+    if getattr(args, "cleanup", False):
+        msg.append(f"{CLEANUP_TRAILER}: v1")
     for kind in ("ADDED", "MODIFIED", "REMOVED", "MOVED"):
         if ids(kind):
             msg.append(f"Spec-{kind.capitalize()}: {ids(kind)}")
@@ -584,6 +800,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         ("delta", "requirement-level spec delta since the baseline"),
                         ("trace", "traceability matrix from @spec tags"),
                         ("check", "fail (exit 1) on untested/orphan/duplicate/unidentified requirements"),
+                        ("lint", "advisory scan for bloat, historical negatives, TODOs, large files, and churn"),
                         ("accept", "commit the sync and advance the baseline"),
                         ("next-id", "allocate the next unused requirement ID for a prefix"),
                         ("log", "list sync commits")]:
@@ -591,8 +808,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         p.add_argument("--json", action="store_true", help="machine-readable output")
         if name == "trace":
             p.add_argument("--id", help="show locations for a single requirement ID")
+        if name == "lint":
+            p.add_argument("--scope", action="append", default=[], help="limit scan to path prefix (repeatable)")
+            p.add_argument("--max-req-words", type=int, default=220, help="flag requirement prose above N words")
+            p.add_argument("--max-src-lines", type=int, default=800, help="flag src/ files above N lines")
+            p.add_argument("--strict", action="store_true", help="exit 1 when lint warnings are found")
         if name == "accept":
             p.add_argument("-m", "--message", default="", help="short summary for the commit subject")
+            p.add_argument("--cleanup", action="store_true", help="add Spec-Cleanup: v1 trailer to reset churn counter")
             p.add_argument("--force", action="store_true", help="accept even if 'check' fails")
         if name == "next-id":
             p.add_argument("prefix", help="uppercase ID prefix, e.g. AUTH")
@@ -602,8 +825,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     handlers = {"init": cmd_init, "status": cmd_status, "base": cmd_base, "delta": cmd_delta,
-                "trace": cmd_trace, "check": cmd_check, "accept": cmd_accept, "next-id": cmd_next_id,
-                "log": cmd_log}
+                "trace": cmd_trace, "check": cmd_check, "lint": cmd_lint, "accept": cmd_accept,
+                "next-id": cmd_next_id, "log": cmd_log}
     try:
         return handlers[args.command](Git(Path(args.root).resolve()), args)
     except SpecDriveError as e:

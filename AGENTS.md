@@ -44,7 +44,8 @@ This project operates on the **Spec-as-Source** paradigm. In this repository, **
    - `python scripts/specdrive.py delta`: Inspect requirement-level changes vs baseline.
    - `python scripts/specdrive.py trace`: View the traceability matrix.
    - `python scripts/specdrive.py check`: Run automated validation checks.
-   - `python scripts/specdrive.py accept -m "<msg>"`: Commit synchronized changes (requires explicit user approval).
+   - `python scripts/specdrive.py lint [--scope <path>]`: Run advisory checks for bloat, historical negatives, TODOs, large files, and churn since the last cleanup.
+   - `python scripts/specdrive.py accept -m "<msg>" [--cleanup]`: Commit synchronized changes (requires explicit user approval; `--cleanup` records `Spec-Cleanup: v1`).
 6. **Deep Module Architecture & Seam Discipline**:
    Code generated in `src/` and tests in `test/` must embody **deep modules**: substantial behavior behind small interfaces placed at clean seams.
    - **Vocabulary**: *Module*, *Interface*, *Implementation*, *Depth*, *Seam*, *Adapter*, *Leverage*, *Locality*. (Avoid vague substitutes like "component," "service," or "boundary.")
@@ -60,4 +61,5 @@ This project operates on the **Spec-as-Source** paradigm. In this repository, **
 - **`spec-author`**: Use when drafting, editing, or refining Markdown requirements, or converting ideas into specs. Produces spec edits only, presents them for user review, and stops; never touches `src/` or `test/` and never automatically triggers `spec-sync`.
 - **`spec-sync`**: Use when the user has reviewed and approved spec edits and wants the changes transformed into code and tests. Enforces design document approval for complex/architectural changes, presents synthesized code for user review, and requires explicit user approval before running `accept`.
 - **`spec-verify`**: Use when auditing test coverage, checking for code drift, or triaging whether a bug is a spec bug vs an implementation bug.
-- **`spec-submit`**: The final step of the SpecDrive process. Use when pushing committed changes to the upstream remote, closing completely fixed issues, configuring code reviews / pull requests with issue-closing annotations (e.g. 'Closes #123'), and commenting 'Fixed in release <version>' on fixed issues when release tags are pushed or merged.
+- **`spec-cleanup`**: Use for periodic holistic or scoped audits and cleanup across `spec/`, `src/`, `test/`, and companion docs (4 parallel read-only audit subagents, user decision interview, Gate A spec consolidation, Gate B/C code compliance & deep-module refactoring, and `accept --cleanup`).
+- **`spec-submit`**: The final step of the SpecDrive process. Use when pushing committed changes to the upstream remote, closing completely fixed issues, configuring code reviews / pull requests with issue-closing annotations (e.g. 'Closes #123'), commenting 'Fixed in release <version>' on fixed issues when release tags are pushed or merged, and surfacing a low-noise scoped `spec-cleanup` suggestion only when `specdrive.py lint` reports accumulated churn.

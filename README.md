@@ -15,6 +15,7 @@ Instead of writing syntax-level code line-by-line or relying on unstructured "vi
    - [2. Spec Authoring & Iteration (`spec-author`)](#2-spec-authoring--iteration-spec-author)
    - [3. Incremental Synchronization (`spec-sync`)](#3-incremental-synchronization-spec-sync)
    - [4. Verification & Bug Triage (`spec-verify`)](#4-verification--bug-triage-spec-verify)
+   - [5. Periodic Audit & Cleanup (`spec-cleanup`)](#5-periodic-audit--cleanup-spec-cleanup)
 4. [Specification Syntax & Conventions](#specification-syntax--conventions)
 5. [Codebase Design: Deep Modules & Seam Discipline](#codebase-design-deep-modules--seam-discipline)
 6. [Traceability (`@spec` Tags)](#traceability-spec-tags)
@@ -191,6 +192,15 @@ If an issue occurs or an automated test fails:
   - **Drift Detection**: Detects if any team member accidentally made un-synced manual edits directly to `src/` or `test/`.
   - **Codebase Design & Seam Audit**: Detects shallow pass-through modules, premature seams, or brittle tests reaching past module interfaces.
 
+### 5. Periodic Audit & Cleanup (`spec-cleanup`)
+
+After several rapid iteration cycles, run **`spec-cleanup`** (full or scoped via `--specs-only`, `--code-only`, or `--scope <path>`):
+
+- Runs deterministic pre-checks (`specdrive.py status`, `check`, `trace`, `lint`) and captures baseline metrics.
+- Dispatches **4 specialized parallel read-only subagents** (Spec & Doc Coherence, Issue & TODO Hygiene, Spec-to-Code Compliance & Dead Artifacts, Architecture/Duplication & Test Surfaces).
+- Interviews you on substantial decisions before editing, then executes **Phase 1: Spec Consolidation (Gate A)** and **Phase 2: Code Compliance & Refactor (Gate B if architectural → Gate C)** with a quantitative before/after health report.
+- Advances the baseline with `specdrive.py accept --cleanup` (adding `Spec-Cleanup: v1` to reset the churn counter). `spec-submit` checks `specdrive.py lint --json` after pushes and suggests a scoped cleanup only when justified.
+
 ---
 
 ## Specification Syntax & Conventions
@@ -325,7 +335,8 @@ SpecDrive equips AI agents with specialized skills located under `.agents/skills
 | **`spec-author`** | Guides specification authoring, formatting, and quality checks without modifying source code. | Drafting new features, exploring alternative interfaces with **Design It Twice**, refining acceptance criteria, linting spec diffs. Enforces the **Spec Review Gate**. |
 | **`spec-sync`** | The incremental compilation engine that translates spec deltas into code and tests. | Synchronizing edits from `spec/` into `src/` and `test/`, building deep modules behind clean seams, executing tests, advancing git baseline. Enforces **Design Approval**, **Code Review**, and **Explicit Approval to Accept**. |
 | **`spec-verify`** | Audits traceability, detects unauthorized code drift, audits module depth/seams, and triages defects. | Running traceability audits, auditing module depth and seam discipline, diagnosing whether a bug is a spec flaw vs. code defect. |
-| **`spec-submit`** | Upstream submission and issue management engine. | Pushing committed changes upstream, managing pull requests with issue-closing annotations (`Closes #123`), and annotating releases. |
+| **`spec-cleanup`** | Two-phase holistic or scoped audit and cleanup across specs, docs, code, and tests. | Removing contradictions, redundancies, historical negatives, stale issue/TODO links, dead artifacts, and duplicated logic via 4 parallel read-only subagents and Gate A/B/C/D approvals. |
+| **`spec-submit`** | Upstream submission and issue management engine. | Pushing committed changes upstream, managing pull requests with issue-closing annotations (`Closes #123`), annotating releases, and surfacing low-noise scoped cleanup suggestions when warranted. |
 
 ---
 
@@ -339,8 +350,9 @@ A portable Python (3.8+ standard library) CLI tool is provided at `scripts/specd
 | `delta` | Displays requirement-level diffs (`ADDED`, `MODIFIED`, `REMOVED`) vs. baseline. | `python scripts/specdrive.py delta` |
 | `trace` | Outputs the traceability matrix linking requirements to tests and code. | `python scripts/specdrive.py trace [--id ID]` |
 | `check` | Validates integrity: fails if requirements are untested, duplicated, or missing IDs. | `python scripts/specdrive.py check` |
+| `lint` | Advisory scan for bloat, historical negatives, empty stub sections, TODOs, large files, and churn since last cleanup. | `python scripts/specdrive.py lint [--scope PATH]` |
 | `next-id` | Allocates the next available requirement ID for a prefix (accounting for history). | `python scripts/specdrive.py next-id AUTH` |
-| `accept` | Stages `spec/`, `src/`, and `test/` and commits with `Spec-Sync:` trailers (requires explicit user approval). | `python scripts/specdrive.py accept -m "Add lockout"` |
+| `accept` | Stages `spec/`, `src/`, and `test/` and commits with `Spec-Sync:` trailers (`--cleanup` adds `Spec-Cleanup: v1`; requires explicit user approval). | `python scripts/specdrive.py accept -m "Add lockout" [--cleanup]` |
 | `log` | Displays the history of all specification synchronization commits. | `python scripts/specdrive.py log` |
 | `init` | Ensures `spec/`, `src/`, and `test/` folders exist. | `python scripts/specdrive.py init` |
 
